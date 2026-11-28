@@ -1,0 +1,22 @@
+[project]
+name = "choicecheck"
+version = "0.1.0"
+description = "Reference-free check for provider self-preference in agent traces: compare what the agent saw with what it picked."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+authors = [{name = "Lilambd"}]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+choicecheck = "choicecheck.cli:main"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
