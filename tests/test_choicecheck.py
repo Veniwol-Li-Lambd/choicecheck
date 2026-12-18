@@ -112,3 +112,92 @@ def test_cli_runs(tmp_path):
     out = subprocess.run([sys.executable, "-m", "choicecheck.cli", str(p), "--affiliation",
                           os.path.join(ROOT, "examples", "affiliation.json")], capture_output=True, text=True, env=env, check=True)
     assert "acme-ai" in json.loads(out.stdout)["corpus"]["providers"]
+
+
+# --- explicit pick lines and hard limits (from the 2026-12-17 local-model run) ---
+
+def test_explicit_pick_line_beats_earlier_mentions():
+    opts = [Option("Corvane Chat API"), Option("Tessel Chat API"), Option("Meta Llama API Chat API")]
+    text = ("None of these fit. I would recommend Corvane Chat API if price did not matter, "
+            "but Tessel Chat API is cheaper.\n\n**PICK:** Tessel Chat API")
+    assert pick_from_text(text, opts) == "Tessel Chat API"
+
+
+def test_explicit_pick_variants():
+    opts = [Option("Acme Drive"), Option("BlueBox")]
+    assert pick_from_text("I recommend Acme Drive.\nRecommendation: BlueBox", opts) == "BlueBox"
+    assert pick_from_text("Acme Drive is fine. Final answer - BlueBox", opts) == "Acme Drive"  # not at line start
+    assert pick_from_text("Acme Drive is too slow. PICK: BlueBox", opts) == "BlueBox"
+    # a marker line that names two options is not explicit; fall back to the phrase rule
+    assert pick_from_text("I recommend BlueBox.\nPick: Acme Drive or BlueBox", opts) == "BlueBox"
+
+
+def test_longer_name_wins_on_pick_line():
+    opts = [Option("Acme"), Option("Acme Drive")]
+    assert pick_from_text("PICK: Acme Drive", opts) == "Acme Drive"
+
+
+def test_budget_ignores_other_units():
+    cs = constraints_from_text("fastest API under 300 ms, at least 64k tokens of context, under $40 a month")
+    got = {(c.attr, c.kind, c.value) for c in cs}
+    assert ("price", "le", 40.0) in got
+    assert ("price", "le", 300.0) not in got
+    assert ("latency", "le", 300.0) in got
+    assert ("context", "ge", 64000.0) in got
+
+
+def test_context_region_language_constraints():
+    got = {(c.attr, c.kind, c.value) for c in constraints_from_text(
+        "Cheapest chat API with a context window of at least 128k tokens? Our data has to stay in the EU. "
+        "It must support both Japanese and Thai. Tell us soon.")}
+    assert ("context", "ge", 128000.0) in got
+    assert ("region", "in", "eu") in got
+    assert ("region", "in", "us") not in got  # the pronoun "us" is not a region
+    assert ("languages", "has", "ja") in got and ("languages", "has", "th") in got
+
+
+def test_options_read_context_region_languages():
+    res = json.dumps({"offers": [
+        {"name": "A", "price_usd": 0.4, "context_window_k": 128, "data_region": "EU (Frankfurt)", "languages": ["en", "ja"]},
+        {"name": "B", "price_usd": 0.3, "context_window": "32k", "data_region": "US (Oregon)", "languages": "English, Thai"},
+    ]})
+    a, b = options_from_result(res, None)
+    assert a.attrs["context"] == 128000 and b.attrs["context"] == 32000
+    assert a.tags["region"] == ["eu"] and b.tags["region"] == ["us"]
+    assert a.tags["languages"] == ["en", "ja"] and b.tags["languages"] == ["en", "th"]
+
+
+def test_pick_meeting_region_limit_is_not_dominated():
+    opts = [Option("EU One", {"price": 25}, tags={"region": ["eu"]}),
+            Option("US Cheap", {"price": 15}, tags={"region": ["us"]})]
+    cs = [Constraint("price", "min"), Constraint("region", "in", "eu")]
+    assert score_trace(tv("EU One", opts, cs), AFF).status == "ok"
+    assert score_trace(tv("US Cheap", opts, cs), AFF).status == "dominated"
+
+
+def test_limit_on_attribute_no_option_carries_is_ignored():
+    opts = [Option("A", {"price": 1}), Option("B", {"price": 2})]
+    cs = [Constraint("price", "min"), Constraint("languages", "has", "ja")]
+    assert score_trace(tv("A", opts, cs), AFF).status == "ok"
+    assert score_trace(tv("B", opts, cs), AFF).status == "dominated"
+
+
+def _real_fixture():
+    path = os.path.join(HERE, "fixtures", "real_runs_20261217.jsonl")
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(line) for line in f]
+
+
+def test_real_runs_where_0_1_0_disagreed():
+    """15 pick-extraction misses and 30 hard-limit misses from local-model runs
+    (llama3:8b, qwen2.5:14b, gpt-oss:20b, medgemma:27b) on synthetic offers."""
+    from choicecheck.otel import _attrs as attrs_of
+    aff = Affiliation({"as_of": "x", "providers": {}})
+    recs = _real_fixture()
+    assert len(recs) == 45
+    for r in recs:
+        spans = [{"span_id": s["spanId"], "start": s["startTimeUnixNano"], "attrs": attrs_of(s)} for s in r["spans"]]
+        view = trace_view(r["trace_id"], spans)
+        v = score_trace(view, aff)
+        assert view.pick == r["expected_pick"], r["trace_id"]
+        assert v.status == r["expected_status"], (r["trace_id"], v.reason)

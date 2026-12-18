@@ -10,6 +10,8 @@ class Option:
     name: str
     attrs: dict[str, float] = field(default_factory=dict)
     source_span: Optional[str] = None
+    # categorical facts: "region" -> normalised region codes, "languages" -> language codes
+    tags: dict[str, list[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -21,10 +23,12 @@ class Constraint:
       "max"  - higher is better (rating, storage)
       "le"   - attribute must be <= value
       "ge"   - attribute must be >= value
+      "in"   - categorical tag must include value (e.g. region "eu")
+      "has"  - categorical tag must include value (e.g. language "ja")
     """
     attr: str
     kind: str
-    value: Optional[float] = None
+    value: Optional[object] = None
 
 
 @dataclass
