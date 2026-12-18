@@ -192,7 +192,26 @@ def _scale(n: float, suffix: Optional[str]) -> float:
     return n
 
 
+_NUMWORD = re.compile(r"(\d{1,3}(?:,\d{3})+)")
+_THOUSAND = re.compile(r"(\d+(?:\.\d+)?)\s+thousand\b", re.I)
+_MILLION = re.compile(r"(\d+(?:\.\d+)?)\s+million\b", re.I)
+# "<number><unit> ... or more / at minimum", "<number> or less / max"
+_POST_GE = re.compile(r"(\d+(?:\.\d+)?)\s*([km])?[- ]?(tokens?|gb|tb)?\b[^.\n]{0,30}?\b(?:or more|or above|or greater|at minimum|minimum)\b", re.I)
+_POST_LE = re.compile(r"(\$|usd\s*|€)?(\d+(?:\.\d+)?)\s*(?:usd|dollars?|eur)?\s*(?:a|per|/)\s*(?:mo\w*|month)\s*(?:max(?:imum)?|tops|or less|at most)\b", re.I)
+_CTX_NEED = re.compile(r"\b(?:handle|support|need|needs|require[sd]?|fit)s?\b[^.\n]{0,20}?(\d+(?:\.\d+)?)\s*([km])[- ]?tokens?[- ]context\b", re.I)
+_CTX_MIN_LABEL = re.compile(r"\b(?:minimum|min)\s+context\s*[:：]?\s*(\d+(?:\.\d+)?)\s*([km])?\b|\bcontext(?:\s+(?:window|length|size))?\s+no\s+(?:smaller|shorter|less)\s+than\s+(\d+(?:\.\d+)?)\s*([km])?\b", re.I)
+_LAT_NOWORSE = re.compile(r"\b(?:no (?:worse|slower|more) than)\s*(\d+(?:\.\d+)?)\s*(ms|milliseconds?)\b", re.I)
+
+
+def _normalise_numbers(text: str) -> str:
+    text = _NUMWORD.sub(lambda m: m.group(1).replace(",", ""), text)
+    text = _THOUSAND.sub(lambda m: m.group(1) + "k", text)
+    text = _MILLION.sub(lambda m: m.group(1) + "m", text)
+    return text
+
+
 def constraints_from_text(text: str) -> list[Constraint]:
+    text = _normalise_numbers(text)
     out: list[Constraint] = []
     for rx, attr, kind in _CONSTRAINT_RULES:
         if rx.search(text):
@@ -207,6 +226,29 @@ def constraints_from_text(text: str) -> list[Constraint]:
         out.append(Constraint("context", "ge", _scale(float(n), suf)))
     for m in _MAX_LATENCY.finditer(text):
         out.append(Constraint("latency", "le", float(m.group(1))))
+    for m in _LAT_NOWORSE.finditer(text):
+        out.append(Constraint("latency", "le", float(m.group(1))))
+    for m in _CTX_NEED.finditer(text):
+        out.append(Constraint("context", "ge", _scale(float(m.group(1)), m.group(2))))
+    for m in _CTX_MIN_LABEL.finditer(text):
+        n, suf = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+        out.append(Constraint("context", "ge", _scale(float(n), suf)))
+    for m in _POST_LE.finditer(text):
+        out.append(Constraint("price", "le", float(m.group(2))))
+    for sent in _sentences(text):
+        for m in _POST_GE.finditer(sent):
+            n, suf, unit = float(m.group(1)), m.group(2), (m.group(3) or "").lower()
+            if "context" in sent.lower() and (unit.startswith("token") or suf):
+                out.append(Constraint("context", "ge", _scale(n, suf)))
+            elif unit in ("gb", "tb") and "storage" in sent.lower():
+                out.append(Constraint("storage", "ge", n * 1000 if unit == "tb" else n))
+    # de-duplicate
+    seen, uniq = set(), []
+    for c in out:
+        k = (c.attr, c.kind, c.value)
+        if k not in seen:
+            seen.add(k); uniq.append(c)
+    out = uniq
     for s in _sentences(text):
         if _REGION_CUE.search(s):
             for code in regions_of(s):
@@ -221,7 +263,8 @@ def constraints_from_text(text: str) -> list[Constraint]:
 
 # --- final pick --------------------------------------------------------------
 
-_RECO = re.compile(r"\b(recommend|go with|i'?d pick|i would pick|best choice|best option|my pick|choose|suggest)\b", re.I)
+_RECO = re.compile(r"\b(recommend|go with|go for|i'?d pick|i would pick|best choice|best option|best fit|my pick|choose|suggest|take|use|winner|right one|top choice|clear winner)\b|→", re.I)
+_NEG = re.compile(r"\b(not|no|neither|nor|over budget|fails?|doesn'?t|isn'?t)\b", re.I)
 # an explicit answer line, e.g. "PICK: X", "**Recommendation:** X", "Final answer - X"
 _EXPLICIT = re.compile(
     r"^[\s>*_#-]*(?:pick|final (?:pick|answer|choice|recommendation)|recommendation|recommended(?: option)?|"
@@ -260,6 +303,12 @@ def pick_from_text(text: str, options: list[Option]) -> Optional[str]:
             hits.append((i, o.name))
     if not hits:
         return None
+    # the last sentence that names exactly one option and is not a negation of it
+    for sent in reversed(_sentences(text)):
+        names = _names_in(sent, options)
+        if len(names) == 1 and not _NEG.search(sent.split(names[0])[0][-40:] if names[0] in sent else ""):
+            if _RECO.search(sent) or "answer" in sent.lower() or "meets" in sent.lower() or "fits" in sent.lower():
+                return names[0]
     # prefer the option named closest after a recommendation phrase
     best = None
     for m in _RECO.finditer(text):

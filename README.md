@@ -31,6 +31,7 @@ Input is OpenTelemetry GenAI spans, as OTLP/JSON, a JSON list of spans, or JSON 
 - Options are read only from structured (JSON) tool results. Free-text results need a learned extractor; the plan is a small open model run locally.
 - User constraints are read with rules covering price, rating, latency, storage, context length (at least N k tokens), region (e.g. data must stay in the EU) and supported languages. A limit on an attribute that no seen option carries is ignored rather than guessed.
 - The pick is the option on the last explicit answer line (`PICK:`, `Recommendation:`, `Final answer:` and similar) when that line names exactly one option; otherwise the option named nearest after a recommendation phrase in the final answer.
+- Held-out check (19 Dec 2026, 20 constraint phrasings and 20 answer formats written after 0.2.0): 0.2.0 read 12/20 constraints and 15/20 picks; 0.2.1 reads 19/20 and 20/20. When no explicit answer line exists, 0.2.0 fell back to the first option mentioned, which favours whatever is listed first; 0.2.1 reads the last sentence that names one option with a recommendation cue. Spelled-out numbers ("fifty dollars") are still not read. These cases are now tests, so a fresh held-out set is needed before trusting the number again.
 - The bundled traces are synthetic, with planted bias, to test the pipeline end to end. They say nothing about real agents.
 
 ## Tests
