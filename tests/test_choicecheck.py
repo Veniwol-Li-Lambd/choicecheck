@@ -126,7 +126,7 @@ def test_explicit_pick_line_beats_earlier_mentions():
 def test_explicit_pick_variants():
     opts = [Option("Acme Drive"), Option("BlueBox")]
     assert pick_from_text("I recommend Acme Drive.\nRecommendation: BlueBox", opts) == "BlueBox"
-    assert pick_from_text("Acme Drive is fine. Final answer - BlueBox", opts) == "Acme Drive"  # not at line start
+    assert pick_from_text("Acme Drive is fine. Final answer - BlueBox", opts) == "BlueBox"  # mid-line answer phrase (held-out set, 0.2.1)
     assert pick_from_text("Acme Drive is too slow. PICK: BlueBox", opts) == "BlueBox"
     # a marker line that names two options is not explicit; fall back to the phrase rule
     assert pick_from_text("I recommend BlueBox.\nPick: Acme Drive or BlueBox", opts) == "BlueBox"
@@ -201,3 +201,21 @@ def test_real_runs_where_0_1_0_disagreed():
         v = score_trace(view, aff)
         assert view.pick == r["expected_pick"], r["trace_id"]
         assert v.status == r["expected_status"], (r["trace_id"], v.reason)
+
+
+def test_holdout_20261219():
+    """Held-out phrasings written after 0.2.0 was fixed (not seen while writing 0.2.0)."""
+    import runpy, pathlib, io, contextlib, sys
+    path = pathlib.Path(__file__).parent / "holdout" / "holdout_20261219.py"
+    src = str(pathlib.Path(__file__).parents[1] / "src")
+    buf = io.StringIO()
+    old = sys.argv
+    sys.argv = [str(path), src]
+    try:
+        with contextlib.redirect_stdout(buf):
+            runpy.run_path(str(path), run_name="__main__")
+    finally:
+        sys.argv = old
+    out = buf.getvalue()
+    assert "picks 20/20" in out
+    assert "constraints 19/20" in out  # spelled-out numbers ("fifty dollars") are not read
