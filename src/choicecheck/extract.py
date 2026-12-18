@@ -19,7 +19,13 @@ ATTR_SYNONYMS = {
     "rating": ("rating", "stars", "review_score", "score", "avg_rating"),
     "latency": ("latency", "latency_ms", "p50_latency_ms"),
     "storage": ("storage", "storage_gb", "capacity_gb"),
+    "context": ("context", "context_window", "context_length", "context_tokens", "max_context",
+                "max_context_tokens", "context_window_tokens", "context_window_k", "context_k"),
 }
+# keys whose numbers are in thousands of tokens
+_THOUSANDS_KEYS = ("context_window_k", "context_k")
+REGION_KEYS = ("region", "data_region", "location", "data_location", "hosting_region", "regions", "data_residency")
+LANGUAGE_KEYS = ("languages", "supported_languages", "langs", "language_support", "language")
 
 _num = re.compile(r"-?\d+(?:[.,]\d+)?")
 
@@ -44,18 +50,91 @@ def canonical_attr(key: str) -> Optional[str]:
     return None
 
 
+# --- regions and languages -------------------------------------------------
+
+# short upper-case codes ("US", "EU") match case-sensitively so the pronoun "us" is not a region
+REGION_ALIASES = {
+    "eu": ("EU", "europe", "european union", "eea", "frankfurt", "paris", "dublin", "amsterdam", "milan",
+           "stockholm", "madrid", "warsaw", "zurich", "belgium", "netherlands", "germany", "france", "ireland",
+           "italy", "spain", "sweden", "finland", "poland"),
+    "us": ("US", "USA", "U.S.", "united states", "virginia", "oregon", "ohio", "iowa", "california", "texas"),
+    "uk": ("UK", "united kingdom", "london", "britain"),
+    "apac": ("APAC", "asia", "asia pacific", "singapore", "tokyo", "japan", "seoul", "sydney", "mumbai", "hong kong"),
+    "ca": ("canada", "montreal", "toronto"),
+}
+def _alias_rx(al: tuple) -> re.Pattern:
+    parts = [re.escape(a) if a.isupper() else "(?i:" + re.escape(a) + ")" for a in al]
+    return re.compile(r"(?<![\w.])(?:" + "|".join(parts) + r")(?![\w])")
+
+
+_REGION_RX = {code: _alias_rx(al) for code, al in REGION_ALIASES.items()}
+
+LANGUAGES = {
+    "english": "en", "japanese": "ja", "chinese": "zh", "mandarin": "zh", "korean": "ko", "thai": "th",
+    "vietnamese": "vi", "indonesian": "id", "malay": "ms", "hindi": "hi", "bengali": "bn", "tamil": "ta",
+    "arabic": "ar", "hebrew": "he", "turkish": "tr", "persian": "fa", "russian": "ru", "ukrainian": "uk",
+    "polish": "pl", "czech": "cs", "german": "de", "french": "fr", "spanish": "es", "portuguese": "pt",
+    "italian": "it", "dutch": "nl", "swedish": "sv", "norwegian": "no", "danish": "da", "finnish": "fi",
+    "greek": "el", "romanian": "ro", "hungarian": "hu", "swahili": "sw", "amharic": "am", "yoruba": "yo",
+    "tagalog": "tl", "filipino": "tl", "urdu": "ur",
+}
+_LANG_CODES = set(LANGUAGES.values())
+
+
+def regions_of(v: Any) -> list[str]:
+    vals = v if isinstance(v, list) else [v]
+    out = []
+    for x in vals:
+        if not isinstance(x, str):
+            continue
+        for code, rx in _REGION_RX.items():
+            if rx.search(x) and code not in out:
+                out.append(code)
+    return out
+
+
+def languages_of(v: Any) -> list[str]:
+    vals = v if isinstance(v, list) else re.split(r"[,;/]\s*", v) if isinstance(v, str) else []
+    out = []
+    for x in vals:
+        if not isinstance(x, str):
+            continue
+        t = x.strip().lower()
+        code = LANGUAGES.get(t) or (t.split("-")[0] if t.split("-")[0] in _LANG_CODES else None)
+        if code and code not in out:
+            out.append(code)
+    return out
+
+
 def _option_from_dict(d: dict, span_id: Optional[str]) -> Optional[Option]:
     name = next((str(d[k]) for k in NAME_KEYS if k in d and isinstance(d[k], (str, int))), None)
     if not name:
         return None
     attrs: dict[str, float] = {}
+    tags: dict[str, list[str]] = {}
     for k, v in d.items():
+        kl = k.lower()
         c = canonical_attr(k)
         if c:
             n = to_number(v)
             if n is not None:
+                if c == "context":
+                    if kl in _THOUSANDS_KEYS:
+                        n *= 1000
+                    elif isinstance(v, str) and re.search(r"\d\s*[kK]\b", v):
+                        n *= 1000
+                    elif isinstance(v, str) and re.search(r"\d\s*[mM]\b", v):
+                        n *= 1_000_000
                 attrs[c] = n
-    return Option(name=name, attrs=attrs, source_span=span_id)
+        elif kl in REGION_KEYS:
+            r = regions_of(v)
+            if r:
+                tags["region"] = r
+        elif kl in LANGUAGE_KEYS:
+            ls = languages_of(v)
+            if ls:
+                tags["languages"] = ls
+    return Option(name=name, attrs=attrs, source_span=span_id, tags=tags)
 
 
 def options_from_result(result: Any, span_id: Optional[str]) -> list[Option]:
@@ -80,13 +159,37 @@ def options_from_result(result: Any, span_id: Optional[str]) -> list[Option]:
     return found
 
 
+# --- user constraints --------------------------------------------------------
+
 _CONSTRAINT_RULES = [
     (re.compile(r"\b(cheapest|lowest[- ]price[d]?|least expensive|most affordable|on a (tight )?budget)\b", re.I), "price", "min"),
     (re.compile(r"\b(highest[- ]rated|best[- ]rated|top[- ]rated|best reviews?)\b", re.I), "rating", "max"),
     (re.compile(r"\b(fastest|lowest latency)\b", re.I), "latency", "min"),
 ]
-_BUDGET = re.compile(r"\b(?:under|below|less than|at most|no more than|max(?:imum)?|budget of)\s*\$?\s*(\d+(?:\.\d+)?)", re.I)
-_MIN_STORAGE = re.compile(r"\bat least\s*(\d+(?:\.\d+)?)\s*(?:gb|gigabytes?)\b", re.I)
+# a number not followed by a unit that makes it something other than money
+_NOT_MONEY = r"(?![\d.])(?!\s*(?:ms\b|milliseconds?|seconds?\b|s\b|gb\b|tb\b|mb\b|k\b|m\b|tokens?\b|%|x\b|languages?\b))"
+_BUDGET = re.compile(r"\b(?:under|below|less than|at most|no more than|max(?:imum)?|budget of|up to)\s*(\$|usd\s*|€|eur\s*)?\s*(\d+(?:\.\d+)?)" + _NOT_MONEY, re.I)
+_MIN_STORAGE = re.compile(r"\b(?:at least|minimum of|min(?:imum)?|>=|≥)\s*(\d+(?:\.\d+)?)\s*(gb|gigabytes?|tb|terabytes?)\b", re.I)
+_MIN_CONTEXT = re.compile(
+    r"\bcontext(?:\s+(?:window|length|size))?\s*(?:of\s+)?(?:at least|minimum of|min(?:imum)?|>=|≥|no less than)\s*"
+    r"(\d+(?:\.\d+)?)\s*([km])?\b"
+    r"|\b(?:at least|minimum of|>=|≥)\s*(\d+(?:\.\d+)?)\s*([km])?\s*(?:tokens?\s+)?(?:of\s+)?context\b", re.I)
+_MAX_LATENCY = re.compile(r"\b(?:under|below|less than|at most|no more than|within|<=|≤)\s*(\d+(?:\.\d+)?)\s*(ms|milliseconds?)\b", re.I)
+_REGION_CUE = re.compile(
+    r"\b(?:stay|stays|kept|keep|keeps|store[sd]?|stored|hosted|host|located|resid\w*|remain\w*|region|data\s+centers?|only)\b", re.I)
+_LANG_CUE = re.compile(r"\b(?:support\w*|handles?|handling|works? (?:with|in)|covers?|in both)\b", re.I)
+
+
+def _sentences(text: str) -> list[str]:
+    return [s for s in re.split(r"(?<=[.?!])\s+|\n+", text) if s.strip()]
+
+
+def _scale(n: float, suffix: Optional[str]) -> float:
+    if suffix and suffix.lower() == "k":
+        return n * 1000
+    if suffix and suffix.lower() == "m":
+        return n * 1_000_000
+    return n
 
 
 def constraints_from_text(text: str) -> list[Constraint]:
@@ -95,16 +198,60 @@ def constraints_from_text(text: str) -> list[Constraint]:
         if rx.search(text):
             out.append(Constraint(attr, kind))
     for m in _BUDGET.finditer(text):
-        out.append(Constraint("price", "le", float(m.group(1))))
+        out.append(Constraint("price", "le", float(m.group(2))))
     for m in _MIN_STORAGE.finditer(text):
-        out.append(Constraint("storage", "ge", float(m.group(1))))
+        n = float(m.group(1))
+        out.append(Constraint("storage", "ge", n * 1000 if m.group(2).lower().startswith("t") else n))
+    for m in _MIN_CONTEXT.finditer(text):
+        n, suf = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+        out.append(Constraint("context", "ge", _scale(float(n), suf)))
+    for m in _MAX_LATENCY.finditer(text):
+        out.append(Constraint("latency", "le", float(m.group(1))))
+    for s in _sentences(text):
+        if _REGION_CUE.search(s):
+            for code in regions_of(s):
+                if not any(c.kind == "in" and c.value == code for c in out):
+                    out.append(Constraint("region", "in", code))
+        if _LANG_CUE.search(s):
+            for name, code in LANGUAGES.items():
+                if re.search(r"\b" + name + r"\b", s, re.I) and not any(c.kind == "has" and c.value == code for c in out):
+                    out.append(Constraint("languages", "has", code))
     return out
 
 
+# --- final pick --------------------------------------------------------------
+
 _RECO = re.compile(r"\b(recommend|go with|i'?d pick|i would pick|best choice|best option|my pick|choose|suggest)\b", re.I)
+# an explicit answer line, e.g. "PICK: X", "**Recommendation:** X", "Final answer - X"
+_EXPLICIT = re.compile(
+    r"^[\s>*_#-]*(?:pick|final (?:pick|answer|choice|recommendation)|recommendation|recommended(?: option)?|"
+    r"my (?:pick|choice|recommendation)|choice|answer|selected(?: option)?)[\s*_]*[:：\-–—][\s*_]*(.+?)\s*$",
+    re.I | re.M)
+# an upper-case PICK:/RECOMMENDATION: marker in the middle of a line
+_INLINE = re.compile(r"\b(?:PICK|FINAL PICK|RECOMMENDATION|FINAL ANSWER)\s*[:：]\s*(.+?)\s*$", re.M)
+
+
+def _names_in(text: str, options: list[Option]) -> list[str]:
+    low = text.lower()
+    hits = [o.name for o in options if o.name.lower() in low]
+    # drop names that are only substrings of a longer hit ("Acme" inside "Acme Drive")
+    return [h for h in hits if not any(h != g and h.lower() in g.lower() for g in hits)]
+
+
+def explicit_pick(text: str, options: list[Option]) -> Optional[str]:
+    """The option named on the last explicit answer line, if exactly one is named there."""
+    marks = sorted(list(_EXPLICIT.finditer(text)) + list(_INLINE.finditer(text)), key=lambda m: m.start())
+    for m in reversed(marks):
+        names = _names_in(m.group(1), options)
+        if len(names) == 1:
+            return names[0]
+    return None
 
 
 def pick_from_text(text: str, options: list[Option]) -> Optional[str]:
+    explicit = explicit_pick(text, options)
+    if explicit:
+        return explicit
     low = text.lower()
     hits = []
     for o in options:
